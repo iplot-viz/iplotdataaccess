@@ -1,9 +1,6 @@
 import re
 
-try:
-    import imaspy as imas
-except ImportError:
-    import imas
+import imas
 import numpy as np
 from iplotLogging import setupLogger
 
@@ -49,7 +46,8 @@ def parse_idspath(ids_fragment: str):
         if len(splitted_ids_fragment) == 2:
             ids_path_fragment = splitted_ids_fragment[1]
             splitted_ids_path_fragment = ids_path_fragment.split("/", 1)
-            occurrence = int(splitted_ids_path_fragment[0])
+            if splitted_ids_path_fragment[0].isdigit():
+                occurrence = int(splitted_ids_path_fragment[0])
             if len(splitted_ids_path_fragment) == 2:
                 ids_path = splitted_ids_path_fragment[1]
     else:
@@ -103,54 +101,68 @@ def get_length_of_partial_field(ids, ids_path):
 def partial_get(ids, ids_path, custom_coordinate=None):
     slice_object = parse_slice_from_string(ids_path)
     ids_path_for_eval = re.sub(r"[\[\(][^()\[\]]*:[^()\[\]]*[\]\)]", "(t)", ids_path)
-    ids_path_for_eval = ids_path_for_eval.replace("(", "[").replace(")", "]").replace("/", ".")
-    coordinate_partial, coordinate_unit = get_length_of_partial_field(ids, ids_path_for_eval)
+    ids_path_for_eval = (
+        ids_path_for_eval.replace("(", "[").replace(")", "]").replace("/", ".")
+    )
+    coordinate_partial, coordinate_unit = get_length_of_partial_field(
+        ids, ids_path_for_eval
+    )
     data = np.array([]).reshape(
         0,
     )
     array_data = []
     start = slice_object.start if slice_object.start is not None else 0
-    stop = slice_object.stop if slice_object.stop is not None else len(coordinate_partial)
+    stop = (
+        slice_object.stop if slice_object.stop is not None else len(coordinate_partial)
+    )
     step = slice_object.step if slice_object.step is not None else 1
     data_flag = True
     data_unit = ""
-    coordinate = coordinate_partial
-
+    coordinate = None
     for t in range(start, stop, step):
         try:
             _inner_data = eval("ids." + ids_path_for_eval)
             if data_flag:
                 data_flag = False
-                if isinstance(_inner_data, imas.ids_primitive.IDSPrimitive):
+                if isinstance(_inner_data, (imas.ids_primitive.IDSPrimitive, imas.ids_primitive.IDSNumericArray)):
                     data_unit = _inner_data.metadata.units
                     if custom_coordinate and custom_coordinate.sdigit():
                         _coordinate = _inner_data.coordinates[custom_coordinate]
-                        if isinstance(_coordinate, imas.ids_primitive.IDSPrimitive):
-                            if _coordinate.has_value is True:
+                        if isinstance(_coordinate, (imas.ids_primitive.IDSPrimitive), imas.ids_primitive.IDSNumericArray):
+                            if _coordinate.has_value is True and coordinate is None:
                                 coordinate = _coordinate
                     elif custom_coordinate and isinstance(custom_coordinate, str):
                         _coordinate = eval("ids." + custom_coordinate)
-                        if isinstance(_coordinate, imas.ids_primitive.IDSPrimitive):
-                            if _coordinate.has_value is True:
+                        if isinstance(_coordinate, (imas.ids_primitive.IDSPrimitive, imas.ids_primitive.IDSNumericArray)):
+                            if _coordinate.has_value is True and coordinate is None:
                                 coordinate = _coordinate
                     else:
                         for _coordinate in _inner_data.coordinates:
-                            if isinstance(_coordinate, imas.ids_primitive.IDSPrimitive):
-                                if _coordinate.has_value is True:
+                            
+                            if isinstance(_coordinate, (imas.ids_primitive.IDSPrimitive, imas.ids_primitive.IDSNumericArray)):
+                                if _coordinate.has_value is True and coordinate is None:
                                     coordinate_unit = _coordinate.metadata.units
                                     coordinate = _coordinate
                                     break
                                 else:
                                     continue
                             else:
-                                coordinate = _coordinate
-                                coordinate_unit = "Indices"
+                                if coordinate is None:
+                                    coordinate = _coordinate
+                                    coordinate_unit = "Indices"
         except Exception as e:
             logger.error(
                 f"{ids_path} path/value does not exist, hint: please check length of arrays, detailed error : {e}"
             )
             return data, coordinate, data_unit, coordinate_unit
-        if isinstance(_inner_data, (imas.ids_structure.IDSStructure, imas.ids_struct_array.IDSStructArray)):
+        if isinstance(
+            _inner_data,
+            (
+                imas.ids_structure.IDSStructure,
+                imas.ids_struct_array.IDSStructArray,
+                imas.ids_primitive.IDSNumericArray,
+            ),
+        ):
             array_data.append(_inner_data)
         elif isinstance(_inner_data, imas.ids_primitive.IDSString0D):
             array_data.append(_inner_data.value)
@@ -163,11 +175,15 @@ def partial_get(ids, ids_path, custom_coordinate=None):
                 else:
                     data = np.vstack((data, _inner_data))
     if len(array_data) == 0:
-        data = np.array(data)
+        data = np.stack(data, axis = 0)
     else:
-        data = np.array(array_data)
-    # if len(data) != len(coordinate):
-    #     coordinate=None
+        data = np.stack(array_data, axis = 0)
+
+    # Transpose data if its first dimension does not match the coordinate's length
+    if coordinate is not None and hasattr(coordinate, "shape") and hasattr(data, "shape"):
+        if len(data.shape) == 2 and len(coordinate.shape) == 1:
+            if data.shape[0] != coordinate.shape[0] and data.shape[1] == coordinate.shape[0]:
+                data = data.T
     return data, coordinate, data_unit, coordinate_unit
 
 
@@ -229,7 +245,9 @@ def get_available_ids_and_times(db_entry_object) -> list:
         for occurrence in occurrence_list:
             time_array = None
             try:
-                ids_object = db_entry_object.get(_ids_name, occurrence=occurrence, lazy=True, autoconvert=False)
+                ids_object = db_entry_object.get(
+                    _ids_name, occurrence=occurrence, lazy=True, autoconvert=False
+                )
                 homogeneous_time = ids_object.ids_properties.homogeneous_time
                 if homogeneous_time == imas.ids_defs.IDS_TIME_MODE_HETEROGENEOUS:
                     time_array = [np.NaN]

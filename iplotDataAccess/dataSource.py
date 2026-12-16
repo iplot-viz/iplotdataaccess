@@ -13,8 +13,10 @@ logger = setupLogger.get_logger(__name__)
 
 DS_CODAC_TYPE = "CODAC_UDA"
 DS_IMAS_TYPE = "IMAS"
-DS_IMASPY_TYPE = "IMASPY"
 DS_CSV_TYPE = "CSV"
+DS_PYUDA_TYPE = "PYUDA"
+# Old name, for code written against iplotDataAccess 1.5.2 and earlier.
+DS_IMASPY_TYPE = DS_IMAS_TYPE
 
 class RTHException(Exception):
     pass
@@ -26,8 +28,14 @@ class DataSource(ABC):
     def __init__(self, name: str, config: dict):
         self.default = config.get("default", False)
         self.name = name
+        # Optional controls metadata REST server publishing the variables
+        # visible on HMI; widgets hide the related controls when a source
+        # does not define one.
+        self.controls_metadata = config.get("controlsmetadata")
+        self._hmi_vars = None
         # Stream config
         self.rtStatus = "UNEXISTING"
+        self._rt_start_cancelled = False
         self.errcode = 0
         self.rterrcode = 0
         self.errdesc = ""
@@ -61,6 +69,13 @@ class DataSource(ABC):
     def get_envelope(self, **kwargs) -> DataEnvelope:
         pass
 
+    def get_archive_window(self, **kwargs):
+        """Return archive data for a time window. Subclasses may override to
+        apply caps or switch to envelope mode; ``env_nbp`` sizes that envelope
+        fallback and is meaningless to a plain read."""
+        kwargs.pop('env_nbp', None)
+        return self.get_data(**kwargs)
+
     @abstractmethod
     def search_pulses_df(self, text: str) -> DataFrame:
         pass
@@ -83,6 +98,63 @@ class DataSource(ABC):
 
     def get_var_fields(self, **kwargs):
         pass
+
+    def get_hmi_var_dict(self, refresh: bool = False) -> dict:
+        """Return the HMI variables published by the controls metadata server.
+
+        Maps each variable name to a dict with keys ``description``, ``units``
+        and ``type``. Returns an empty dict when the source has no
+        controlsmetadata server configured or the request fails; the fetched
+        list is cached until ``refresh`` is requested.
+        """
+        if not self.controls_metadata:
+            return {}
+        if self._hmi_vars is not None and not refresh:
+            return self._hmi_vars
+
+        import requests
+        url = str(self.controls_metadata)
+        if '://' not in url:
+            url = f'http://{url}'
+        try:
+            # The controls metadata server lives inside the CODAC network:
+            # bypass any http_proxy/https_proxy meant for external traffic.
+            response = requests.get(f"{url.rstrip('/')}/variable_hmi", timeout=30,
+                                    proxies={"http": None, "https": None})
+            response.raise_for_status()
+            body = response.json()
+        except Exception as exc:
+            logger.error("Controls metadata request to %s failed: %s", url, exc)
+            return {}
+
+        self._hmi_vars = self._parse_hmi_body(body)
+        return self._hmi_vars
+
+    @staticmethod
+    def _parse_hmi_body(body) -> dict:
+        """Normalize the ``variable_hmi`` response into {name: metadata}.
+
+        Accepts both a bare list of entries and a wrapper object holding one,
+        and tolerates the unit/type key variants seen across REST endpoints.
+        """
+        if isinstance(body, dict):
+            body = next((v for v in body.values() if isinstance(v, list)), None)
+        if not isinstance(body, list):
+            return {}
+
+        result = {}
+        for entry in body:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get('variable') or entry.get('name')
+            if not name:
+                continue
+            result[str(name)] = {
+                'description': entry.get('description', ''),
+                'units': entry.get('unit', entry.get('units', '')),
+                'type': entry.get('data_type', entry.get('data type', entry.get('type', ''))),
+            }
+        return result
 
     def set_rt_headers(self, headers):
         self.rth = headers
@@ -133,39 +205,43 @@ class DataSource(ABC):
         return True
 
     def start_subscription(self, **kwargs):
-        for _ in range(20):  # Time to update real status if it is STARTED (2 s)
-            if self.rtStatus != "STARTED":
+        if self.rtStatus == "UNEXISTING":
+            logger.warning('ignored starting subscription: no real time handler')
+            return
+        # The receiver thread completes a stop on its own, so the previous
+        # subscription may still be winding down when the next start
+        # arrives; let it settle, unless a stop cancels this start meanwhile.
+        self._rt_start_cancelled = False
+        for _ in range(100):  # 10 s
+            if self._rt_start_cancelled or self.RTHandler.get_status() != "STOPPING":
                 break
             time.sleep(0.1)
-        else:
-            logger.warning('Started subscription with status STARTED')
+        rt_status = self.RTHandler.get_status()
+        if self._rt_start_cancelled or rt_status in ("STARTING", "STARTED", "STOPPING"):
+            logger.warning(f'ignored starting subscription: RT handler is {rt_status}')
+            return
+        try:
+            self.rtStatus = "STARTED"
+            logger.debug("startSubscription ")
+            newparams = kwargs.get("params")
 
-        if self.rtStatus in ["STARTED", "STOPPED"]:
-            for _ in range(60):  # Wait for real status (60 s)
-                if self.rtStatus == self.RTHandler.get_status():
-                    break
-                logger.debug('Waiting status sync for RTHandler')
-                time.sleep(1)
-            else:
-                logger.warning('Subscription and RT handler have different status')
-
-        if self.rtStatus in ["INITIALISED", "STOPPED"]:
-            try:
-                self.rtStatus = "STARTED"
-                logger.debug("startSubscription ")
-                newparams = kwargs.get("params")
-
-                kwargs["origparams"] = copy.deepcopy(kwargs.get("params"))
-                kwargs["params"] = newparams
-                logger.debug("start sub with params=%s and origparams=%s", kwargs["params"], kwargs["origparams"])
-                self.RTHandler.start_subscription(**kwargs)
-            except RTStreamerException:
-                self.rtStatus = "ERROR"
-                self.rterrcode = -2
+            kwargs["origparams"] = copy.deepcopy(kwargs.get("params"))
+            kwargs["params"] = newparams
+            logger.debug("start sub with params=%s and origparams=%s", kwargs["params"], kwargs["origparams"])
+            self.RTHandler.start_subscription(**kwargs)
+        except RTStreamerException:
+            self.rtStatus = "ERROR"
+            self.rterrcode = -2
 
     def stop_subscription(self):
         logger.debug("stopSubscription Y %s ", self.rtStatus)
-        if self.rtStatus == "STARTED":
+        if self.rtStatus == "UNEXISTING":
+            return
+        self._rt_start_cancelled = True
+        # Stop whenever the handler is running, whatever the mirrored status
+        # says: a start that failed once the handler had connected leaves
+        # rtStatus in ERROR with a live subscription behind it.
+        if self.rtStatus == "STARTED" or self.RTHandler.get_status() in ("STARTING", "STARTED"):
             try:
                 logger.debug("stopSubscription Z ")
                 self.RTHandler.stop_subscription()
