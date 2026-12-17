@@ -56,3 +56,19 @@ cython_debug/
 .coverage.*
 coverage.xml
 htmlcov/
+
+# IDE settings
+.idea
+.vscode
+
+# Local tool and shell dotfiles
+.claude/
+.mcp.json
+.ripgreprc
+.gitconfig
+.gitmodules
+.bashrc
+.bash_profile
+.profile
+.zshrc
+.zprofile
